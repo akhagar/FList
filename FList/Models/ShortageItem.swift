@@ -30,6 +30,7 @@ struct ShortageItem: Identifiable, Hashable, Codable {
     var photoData: Data?
     var storeIDs: [UUID]
     var notificationEventID: UUID?
+    var timesNeeded = 1
 
     init(
         id: UUID = UUID(),
@@ -69,7 +70,7 @@ struct ShortageItem: Identifiable, Hashable, Codable {
     enum CodingKeys: String, CodingKey {
         case id, name, quantity, note, restockNote, restockedByName, restockedByRecordName
         case status, addedByName, addedByRecordName, createdAt, restockedAt, photoData, storeIDs
-        case notificationEventID
+        case notificationEventID, timesNeeded
     }
 
     init(from decoder: Decoder) throws {
@@ -96,6 +97,7 @@ struct ShortageItem: Identifiable, Hashable, Codable {
         storeIDs = savedStores.isEmpty ? parsed.storeIDs : savedStores
         notificationEventID = try container.decodeIfPresent(UUID.self, forKey: .notificationEventID)
             ?? parsed.notificationEventID
+        timesNeeded = max(1, try container.decodeIfPresent(Int.self, forKey: .timesNeeded) ?? 1)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -115,10 +117,12 @@ struct ShortageItem: Identifiable, Hashable, Codable {
         try container.encodeIfPresent(photoData, forKey: .photoData)
         try container.encode(storeIDs, forKey: .storeIDs)
         try container.encodeIfPresent(notificationEventID, forKey: .notificationEventID)
+        try container.encode(timesNeeded, forKey: .timesNeeded)
     }
 
     mutating func markNeeded(addedByName: String, addedByRecordName: String) {
         if status == .restocked {
+            if timesNeeded < Int.max { timesNeeded += 1 }
             self.addedByName = addedByName
             self.addedByRecordName = addedByRecordName
         }
@@ -127,6 +131,25 @@ struct ShortageItem: Identifiable, Hashable, Codable {
         restockNote = ""
         restockedByName = ""
         restockedByRecordName = ""
+    }
+
+    var lastStockActivity: Date { restockedAt ?? createdAt }
+
+    func isExpiredFromStock(at cutoff: Date) -> Bool {
+        status == .restocked && lastStockActivity < cutoff
+    }
+
+    static func stockExpirationCutoff(now: Date = .now, calendar: Calendar = .current) -> Date {
+        calendar.date(byAdding: .month, value: -6, to: now) ?? .distantPast
+    }
+
+    static func rankedRestockedItems(in items: [ShortageItem], cutoff: Date) -> [ShortageItem] {
+        items.filter { $0.status == .restocked && !$0.isExpiredFromStock(at: cutoff) }
+            .sorted { lhs, rhs in
+                if lhs.timesNeeded != rhs.timesNeeded { return lhs.timesNeeded > rhs.timesNeeded }
+                if lhs.lastStockActivity != rhs.lastStockActivity { return lhs.lastStockActivity > rhs.lastStockActivity }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
     }
 
     var restockFeedbackLine: String {

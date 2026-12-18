@@ -22,6 +22,7 @@ final class FListStore {
     var currentUserName = L10n.string( "Me")
     var currentUserRecordName = "local"
     var householdName = AppConfig.householdDisplayName
+    var widgetNavigationRequest: WidgetNavigationRequest?
     var errorMessage: String?
     var isBusy = false
     var isRefreshing = false
@@ -71,6 +72,7 @@ final class FListStore {
         }
         nearbyMatcher.onNearbyShopChange = { [weak self] shop in
             self?.nearbyShop = shop
+            self?.publishWidgetSnapshot()
         }
         nearbyMatcher.onResolvedCoordinate = { [weak self] id, latitude, longitude in
             Task { await self?.persistShopCoordinate(id: id, latitude: latitude, longitude: longitude) }
@@ -82,7 +84,7 @@ final class FListStore {
     }
 
     var restockedItems: [ShortageItem] {
-        items.filter { $0.status == .restocked }
+        ShortageItem.rankedRestockedItems(in: items, cutoff: ShortageItem.stockExpirationCutoff())
     }
 
     var buyListItems: [ShortageItem] {
@@ -164,9 +166,9 @@ final class FListStore {
 
     func itemsMatching(_ query: String) -> [ShortageItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return items }
+        let cutoff = ShortageItem.stockExpirationCutoff()
         return items.filter { item in
-            item.matches(
+            !item.isExpiredFromStock(at: cutoff) && item.matches(
                 trimmed,
                 addedBy: displayName(for: item),
                 restockFeedback: restockFeedback(for: item),
@@ -470,6 +472,7 @@ final class FListStore {
         await NotificationManager.shared.retryPending()
         if cloudKit.context == nil { await start() }
         await retryJoinSharedListIfNeeded()
+        if accountKind == .localOnly, pruneLocalStockHistory() { persistLocal() }
         startNearbyStoreMatching()
         guard usesiCloud, hasHousehold, cloudKit.context != nil else { return }
         Task { await enableChangeNotifications() }
@@ -546,6 +549,7 @@ final class FListStore {
         }
         activeNotificationScope = nil
         LocalPersistence.clear()
+        publishWidgetSnapshot()
         CloudKitService.clearSelection()
     }
 
@@ -560,13 +564,6 @@ final class FListStore {
         UserDefaults.standard.removeObject(forKey: "flist.itemBaselineSaved")
     }
 
-    enum ItemAddOutcome {
-        case ignored
-        case created
-        case increasedQuantity
-        case markedNeeded
-    }
-
     @discardableResult
     func addItem(
         name: String,
@@ -576,47 +573,96 @@ final class FListStore {
         storeIDs: [UUID] = [],
         applyNoteToExisting: Bool = true
     ) async -> ItemAddOutcome {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return .ignored }
-
-        if let match = itemsNamed(trimmed).first {
-            var updated = match
-            let outcome: ItemAddOutcome
-            if match.status == .restocked {
-                updated.markNeeded(addedByName: currentUserDisplayName, addedByRecordName: currentUserRecordName)
-                updated.quantity = quantity
-                if applyNoteToExisting {
-                    updated.note = note.isEmpty ? match.note : note
-                }
-                outcome = .markedNeeded
-            } else {
-                updated.quantity = match.quantity + max(1, quantity)
-                if applyNoteToExisting, !note.isEmpty { updated.note = note }
-                outcome = .increasedQuantity
-            }
-            if let photoData {
-                updated.photoData = photoData
-            }
-            if !storeIDs.isEmpty {
-                var seen = Set(updated.storeIDs)
-                updated.storeIDs.append(contentsOf: storeIDs.filter { seen.insert($0).inserted })
-            }
-            await upsert(updated)
-            await removeOtherItems(named: trimmed, keeping: updated.id)
-            return outcome
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .ignored }
+        do {
+            return try await addItemAndWait(name: name, quantity: quantity, note: note,
+                                           photoData: photoData, storeIDs: storeIDs,
+                                           applyNoteToExisting: applyNoteToExisting)
+        } catch {
+            errorMessage = error.flistDisplayMessage
+            await refresh()
+            return .ignored
         }
+    }
 
-        let item = ShortageItem(
-            name: trimmed,
-            quantity: quantity,
-            note: note.trimmingCharacters(in: .whitespacesAndNewlines),
-            addedByName: currentUserDisplayName,
-            addedByRecordName: currentUserRecordName,
-            photoData: photoData,
-            storeIDs: storeIDs
+    private func addItemAndWait(
+        name: String, quantity: Int, note: String, photoData: Data? = nil,
+        storeIDs: [UUID] = [], applyNoteToExisting: Bool = true,
+        expectedList: ItemShortcutList? = nil
+    ) async throws -> ItemAddOutcome {
+        try await beginItemWrite()
+        defer { isSyncing = false }
+        if let expectedList { try validateShortcutList(expectedList) }
+        let addition = try ItemAddition.prepare(
+            items: items, name: name, quantity: quantity, note: note,
+            addedByName: currentUserDisplayName, addedByRecordName: currentUserRecordName,
+            photoData: photoData, storeIDs: storeIDs, applyNoteToExisting: applyNoteToExisting
         )
-        await upsert(item)
-        return .created
+        // A name-only addition must preserve the server's photo, including
+        // when Siri refreshed metadata without downloading its image.
+        try await saveItemWhileLocked(addition.item, updatePhoto: photoData != nil)
+        await removeOtherItems(named: addition.item.name, keeping: addition.item.id)
+        return addition.outcome
+    }
+
+    func addItemFromSiri(name: String, quantity: Int) async throws -> ItemShortcutReceipt {
+        guard hasHousehold else { throw ItemShortcutError.chooseList }
+        guard !isBusy else { throw ItemShortcutError.listChanged }
+        let expectedList = shortcutListIdentity
+        if startTask != nil || accountKind == .checking || (expectedList.usesCloud && cloudKit.context == nil) {
+            await start()
+        }
+        try Task.checkCancellation()
+        try validateShortcutList(expectedList)
+        if expectedList.usesCloud {
+            do {
+                // Refresh the selected list before merging a spoken name. Siri
+                // doesn't need to download photos to perform this operation.
+                try await reloadFromCloud(notify: true, showProgress: false, fullReload: true, includingAssets: false)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw ItemShortcutError.cloudUnavailable
+            }
+        }
+        try validateShortcutList(expectedList)
+        let listName = householdName
+        let outcome: ItemAddOutcome
+        do {
+            outcome = try await addItemAndWait(name: name, quantity: quantity, note: "", expectedList: expectedList)
+        } catch let error as ItemShortcutError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as ItemAdditionError {
+            throw error
+        } catch {
+            throw ItemShortcutError.saveUnconfirmed
+        }
+        widgetNavigationRequest = WidgetNavigationRequest(list: .needed)
+        return ItemShortcutReceipt(itemName: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   householdName: listName, quantity: quantity, outcome: outcome)
+    }
+
+    private var shortcutListIdentity: ItemShortcutList {
+        guard let selection = CloudKitService.savedSelection() else { return .local }
+        return .cloud(zone: selection.zoneName, owner: selection.ownerName,
+                      isOwner: selection.isOwner, user: currentUserRecordName)
+    }
+
+    private func validateShortcutList(_ expected: ItemShortcutList) throws {
+        var cloudIsReady = false
+        if usesiCloud, let context = cloudKit.context {
+            let actual = ItemShortcutList.cloud(zone: context.zoneID.zoneName, owner: context.zoneID.ownerName,
+                                                isOwner: context.isOwner, user: context.currentUserRecordName)
+            cloudIsReady = actual == expected
+        }
+        try expected.validate(current: shortcutListIdentity, hasHousehold: hasHousehold,
+                              isBusy: isBusy, cloudIsReady: cloudIsReady)
+        // A cached iCloud list must never silently become a local-only write.
+        if !expected.usesCloud, usesiCloud || accountKind == .checking {
+            throw ItemShortcutError.listChanged
+        }
     }
 
     func itemsNamed(_ name: String) -> [ShortageItem] {
@@ -628,7 +674,9 @@ final class FListStore {
         // Locally created records can retain this legacy ID after the owner
         // enables iCloud. Invitees must not treat the owner's old items as theirs.
         if !usesiCloud || isOwner { authorIDs.insert("local") }
-        return ShortageItem.restockedSuggestions(in: items, matching: query, preferredAuthorIDs: authorIDs)
+        let cutoff = ShortageItem.stockExpirationCutoff()
+        let currentItems = items.filter { !$0.isExpiredFromStock(at: cutoff) }
+        return ShortageItem.restockedSuggestions(in: currentItems, matching: query, preferredAuthorIDs: authorIDs)
     }
 
     func listedStatus(forName name: String) -> ItemStatus? {
@@ -1278,12 +1326,31 @@ final class FListStore {
     }
 
     private func upsert(_ item: ShortageItem) async {
+        do {
+            try await beginItemWrite()
+            do {
+                defer { isSyncing = false }
+                try await saveItemWhileLocked(item)
+            }
+        } catch {
+            errorMessage = error.flistDisplayMessage
+            await refresh()
+        }
+    }
+
+    private func beginItemWrite() async throws {
         // Keep a background refresh from restoring old buying assignments while
         // the item's status and the cleared buy lists are being saved together.
         while isSyncing {
-            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            try await Task.sleep(for: .milliseconds(50))
         }
+        try Task.checkCancellation()
         isSyncing = true
+    }
+
+    private func saveItemWhileLocked(_ item: ShortageItem, updatePhoto: Bool = true) async throws {
+        let previousItems = items
+        let previousBuyLists = buyLists
         if item.status == .needed, items.contains(where: { $0.id == item.id && $0.status == .restocked }) {
             for index in buyLists.indices {
                 buyLists[index].removeItem(item.id)
@@ -1295,22 +1362,20 @@ final class FListStore {
             items.insert(item, at: 0)
         }
 
-        if usesiCloud {
-            do {
-                try await cloudKit.save(item, actorName: currentUserDisplayName)
+        do {
+            if usesiCloud {
+                try await cloudKit.save(item, updatePhoto: updatePhoto, actorName: currentUserDisplayName)
                 remember(item)
                 persistLocalCache()
-            } catch {
-                errorMessage = error.flistDisplayMessage
-                isSyncing = false
-                await refresh()
-                return
+            } else {
+                try persistLocalChecked()
+                remember(item)
             }
-        } else {
-            remember(item)
-            persistLocal()
+        } catch {
+            items = previousItems
+            buyLists = previousBuyLists
+            throw error
         }
-        isSyncing = false
     }
 
     private func enableChangeNotifications() async {
@@ -1389,6 +1454,26 @@ final class FListStore {
     private var liveSyncTask: Task<Void, Never>?
     private var isSyncing = false
     private var syncRevision: UInt = 0
+    private var stockCleanupRetryAfter: [String: Date] = [:]
+
+    private func expireCloudStockHistory(in items: [ShortageItem]) async -> Set<UUID> {
+        let now = Date.now
+        guard UIApplication.shared.applicationState == .active,
+              let scope = cloudKit.notificationScope,
+              stockCleanupRetryAfter[scope, default: .distantPast] <= now else { return [] }
+        let cutoff = ShortageItem.stockExpirationCutoff(now: now)
+        let candidates = items.lazy.filter { $0.isExpiredFromStock(at: cutoff) }.prefix(50).map(\.id)
+        guard !candidates.isEmpty, !Task.isCancelled else { return [] }
+        do {
+            let result = try await cloudKit.expireRestockedItems(Array(candidates), cutoff: cutoff)
+            if result.shouldRetry { stockCleanupRetryAfter[scope] = now.addingTimeInterval(300) }
+            return result.expired
+        } catch {
+            stockCleanupRetryAfter[scope] = now.addingTimeInterval(300)
+            notificationLog.error("Stock cleanup failed: \(String(describing: error), privacy: .private)")
+            return []
+        }
+    }
 
     private func startLiveSync() {
         guard UIApplication.shared.applicationState == .active,
@@ -1414,7 +1499,7 @@ final class FListStore {
     }
 
     @discardableResult
-    private func reloadFromCloud(notify: Bool, showProgress: Bool, fullReload: Bool) async throws -> Bool {
+    private func reloadFromCloud(notify: Bool, showProgress: Bool, fullReload: Bool, includingAssets: Bool = true) async throws -> Bool {
         // A push during an in-flight fetch must fetch again: the remote change
         // can be newer than that fetch's token. Cancellation bounds wait time.
         while isSyncing {
@@ -1434,14 +1519,15 @@ final class FListStore {
         let hadBaseline = hasItemBaseline
         let state = try await cloudKit.fetchHouseholdState(
             fullReload: shouldReloadFully,
-            includingAssets: shouldReloadFully && UIApplication.shared.applicationState == .active
+            includingAssets: includingAssets && shouldReloadFully && UIApplication.shared.applicationState == .active
         )
-        if !state.hasChanges, !shouldReloadFully {
+        let expiredIDs = await expireCloudStockHistory(in: state.items)
+        if !state.hasChanges, !shouldReloadFully, expiredIDs.isEmpty {
             await NotificationManager.shared.retryPending()
             if UIApplication.shared.applicationState == .active { suppressGeneralCatchup = false }
             return false
         }
-        items = keepingPhotos(in: state.items, from: items)
+        items = keepingPhotos(in: state.items.filter { !expiredIDs.contains($0.id) }, from: items)
         members = keepingPhotos(in: state.members, from: members)
         recipes = keepingPhotos(in: state.recipes, from: recipes)
         shops = keepingCoordinates(in: state.shops, from: shops)
@@ -1478,8 +1564,9 @@ final class FListStore {
         if shouldReloadFully, UIApplication.shared.applicationState == .active {
             await cloudKit.hideMetaRecordsFromLegacyClients()
         }
-        if state.hasChanges { syncRevision &+= 1 }
-        return state.hasChanges
+        let changed = state.hasChanges || !expiredIDs.isEmpty
+        if changed { syncRevision &+= 1 }
+        return changed
     }
 
     private func applyShoppingTrips(_ trips: [ShoppingTrip], notify: Bool) async {
@@ -1733,6 +1820,7 @@ final class FListStore {
             ? AppConfig.householdDisplayName
             : snapshot.householdName
         items = snapshot.items
+        let expiredStock = pruneLocalStockHistory()
         let extras = duplicateExtras(in: items)
         if !extras.isEmpty {
             let extraIDs = Set(extras.map(\.id))
@@ -1757,12 +1845,29 @@ final class FListStore {
             members = snapshot.members
         }
         adoptCurrentUserNameFromMembers()
-        if !extras.isEmpty {
+        if expiredStock || !extras.isEmpty {
             persistLocal()
         }
+        publishWidgetSnapshot()
+    }
+
+    private func pruneLocalStockHistory() -> Bool {
+        // A cached iCloud household must be cleaned up against the server.
+        guard !usesiCloud, UserDefaults.standard.object(forKey: "flist.selectedZoneName") == nil else { return false }
+        let cutoff = ShortageItem.stockExpirationCutoff()
+        let expiredIDs = Set(items.filter { $0.isExpiredFromStock(at: cutoff) }.map(\.id))
+        guard !expiredIDs.isEmpty else { return false }
+        items.removeAll { expiredIDs.contains($0.id) }
+        for id in expiredIDs { knownItems[id] = nil }
+        persistKnownItems()
+        return true
     }
 
     private func persistLocal() {
+        try? persistLocalChecked()
+    }
+
+    private func persistLocalChecked() throws {
         if members.isEmpty {
             members = [
                 FamilyMember(
@@ -1774,6 +1879,23 @@ final class FListStore {
                 )
             ]
         }
+        try LocalPersistence.saveChecked(
+            LocalSnapshot(
+                hasHousehold: hasHousehold,
+                currentUserName: currentUserName,
+                householdName: householdName,
+                items: items,
+                members: members,
+                recipes: recipes,
+                shops: shops,
+                buyLists: buyLists
+            )
+        )
+        publishWidgetSnapshot()
+    }
+
+    private func persistLocalCache() {
+        defer { publishWidgetSnapshot() }
         LocalPersistence.save(
             LocalSnapshot(
                 hasHousehold: hasHousehold,
@@ -1787,20 +1909,12 @@ final class FListStore {
             )
         )
     }
-
-    private func persistLocalCache() {
-        LocalPersistence.save(
-            LocalSnapshot(
-                hasHousehold: hasHousehold,
-                currentUserName: currentUserName,
-                householdName: householdName,
-                items: items,
-                members: members,
-                recipes: recipes,
-                shops: shops,
-                buyLists: buyLists
-            )
-        )
+    private func publishWidgetSnapshot() {
+        WidgetPublisher.publish(WidgetSnapshotBuilder.make(
+            hasHousehold: hasHousehold, householdName: householdName,
+            languageCode: Bundle.main.preferredLocalizations.first ?? "en",
+            items: neededItems, buyingIDs: myBuyingIDs
+        ))
     }
 }
 

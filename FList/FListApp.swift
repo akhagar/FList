@@ -1,3 +1,4 @@
+import AppIntents
 import SwiftUI
 
 @main
@@ -7,6 +8,10 @@ struct FListApp: App {
     @State private var store = CloudKitShareBridge.sharedStore
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @AppStorage(AppAccent.storageKey) private var accentRaw = AppAccent.green.rawValue
+
+    init() {
+        OurStockShortcuts.updateAppShortcutParameters()
+    }
 
     private var appearance: AppAppearance {
         AppAppearance(rawValue: appearanceRaw) ?? .system
@@ -26,7 +31,11 @@ struct FListApp: App {
                     await CloudKitShareBridge.flushPending()
                 }
                 .onOpenURL { url in
-                    CloudKitShareBridge.acceptShare(at: url)
+                    if let list = WidgetList(url: url) {
+                        store.widgetNavigationRequest = WidgetNavigationRequest(list: list)
+                    } else {
+                        CloudKitShareBridge.acceptShare(at: url)
+                    }
                 }
                 .onContinueUserActivity("com.apple.corespotlight.CKShare") { activity in
                     CloudKitShareBridge.accept(userActivity: activity)
