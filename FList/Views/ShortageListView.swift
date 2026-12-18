@@ -167,7 +167,7 @@ struct ShortageListView: View {
     private var bothListsContent: some View {
         let matches = store.itemsMatching(searchText)
         let needed = store.prioritizeForNearbyStore(matches.filter { $0.status == .needed })
-        let restocked = matches.filter { $0.status == .restocked }
+        let restocked = ShortageItem.rankedRestockedItems(in: matches, cutoff: ShortageItem.stockExpirationCutoff())
         return Group {
             if matches.isEmpty {
                 ContentUnavailableView.search(text: searchText)

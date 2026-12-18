@@ -84,7 +84,7 @@ final class FListStore {
     }
 
     var restockedItems: [ShortageItem] {
-        items.filter { $0.status == .restocked }
+        ShortageItem.rankedRestockedItems(in: items, cutoff: ShortageItem.stockExpirationCutoff())
     }
 
     var buyListItems: [ShortageItem] {
@@ -166,9 +166,9 @@ final class FListStore {
 
     func itemsMatching(_ query: String) -> [ShortageItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return items }
+        let cutoff = ShortageItem.stockExpirationCutoff()
         return items.filter { item in
-            item.matches(
+            !item.isExpiredFromStock(at: cutoff) && item.matches(
                 trimmed,
                 addedBy: displayName(for: item),
                 restockFeedback: restockFeedback(for: item),
@@ -472,6 +472,7 @@ final class FListStore {
         await NotificationManager.shared.retryPending()
         if cloudKit.context == nil { await start() }
         await retryJoinSharedListIfNeeded()
+        if accountKind == .localOnly, pruneLocalStockHistory() { persistLocal() }
         startNearbyStoreMatching()
         guard usesiCloud, hasHousehold, cloudKit.context != nil else { return }
         Task { await enableChangeNotifications() }
@@ -673,7 +674,9 @@ final class FListStore {
         // Locally created records can retain this legacy ID after the owner
         // enables iCloud. Invitees must not treat the owner's old items as theirs.
         if !usesiCloud || isOwner { authorIDs.insert("local") }
-        return ShortageItem.restockedSuggestions(in: items, matching: query, preferredAuthorIDs: authorIDs)
+        let cutoff = ShortageItem.stockExpirationCutoff()
+        let currentItems = items.filter { !$0.isExpiredFromStock(at: cutoff) }
+        return ShortageItem.restockedSuggestions(in: currentItems, matching: query, preferredAuthorIDs: authorIDs)
     }
 
     func listedStatus(forName name: String) -> ItemStatus? {
@@ -1451,6 +1454,26 @@ final class FListStore {
     private var liveSyncTask: Task<Void, Never>?
     private var isSyncing = false
     private var syncRevision: UInt = 0
+    private var stockCleanupRetryAfter: [String: Date] = [:]
+
+    private func expireCloudStockHistory(in items: [ShortageItem]) async -> Set<UUID> {
+        let now = Date.now
+        guard UIApplication.shared.applicationState == .active,
+              let scope = cloudKit.notificationScope,
+              stockCleanupRetryAfter[scope, default: .distantPast] <= now else { return [] }
+        let cutoff = ShortageItem.stockExpirationCutoff(now: now)
+        let candidates = items.lazy.filter { $0.isExpiredFromStock(at: cutoff) }.prefix(50).map(\.id)
+        guard !candidates.isEmpty, !Task.isCancelled else { return [] }
+        do {
+            let result = try await cloudKit.expireRestockedItems(Array(candidates), cutoff: cutoff)
+            if result.shouldRetry { stockCleanupRetryAfter[scope] = now.addingTimeInterval(300) }
+            return result.expired
+        } catch {
+            stockCleanupRetryAfter[scope] = now.addingTimeInterval(300)
+            notificationLog.error("Stock cleanup failed: \(String(describing: error), privacy: .private)")
+            return []
+        }
+    }
 
     private func startLiveSync() {
         guard UIApplication.shared.applicationState == .active,
@@ -1498,12 +1521,13 @@ final class FListStore {
             fullReload: shouldReloadFully,
             includingAssets: includingAssets && shouldReloadFully && UIApplication.shared.applicationState == .active
         )
-        if !state.hasChanges, !shouldReloadFully {
+        let expiredIDs = await expireCloudStockHistory(in: state.items)
+        if !state.hasChanges, !shouldReloadFully, expiredIDs.isEmpty {
             await NotificationManager.shared.retryPending()
             if UIApplication.shared.applicationState == .active { suppressGeneralCatchup = false }
             return false
         }
-        items = keepingPhotos(in: state.items, from: items)
+        items = keepingPhotos(in: state.items.filter { !expiredIDs.contains($0.id) }, from: items)
         members = keepingPhotos(in: state.members, from: members)
         recipes = keepingPhotos(in: state.recipes, from: recipes)
         shops = keepingCoordinates(in: state.shops, from: shops)
@@ -1540,8 +1564,9 @@ final class FListStore {
         if shouldReloadFully, UIApplication.shared.applicationState == .active {
             await cloudKit.hideMetaRecordsFromLegacyClients()
         }
-        if state.hasChanges { syncRevision &+= 1 }
-        return state.hasChanges
+        let changed = state.hasChanges || !expiredIDs.isEmpty
+        if changed { syncRevision &+= 1 }
+        return changed
     }
 
     private func applyShoppingTrips(_ trips: [ShoppingTrip], notify: Bool) async {
@@ -1795,6 +1820,7 @@ final class FListStore {
             ? AppConfig.householdDisplayName
             : snapshot.householdName
         items = snapshot.items
+        let expiredStock = pruneLocalStockHistory()
         let extras = duplicateExtras(in: items)
         if !extras.isEmpty {
             let extraIDs = Set(extras.map(\.id))
@@ -1819,10 +1845,22 @@ final class FListStore {
             members = snapshot.members
         }
         adoptCurrentUserNameFromMembers()
-        if !extras.isEmpty {
+        if expiredStock || !extras.isEmpty {
             persistLocal()
         }
         publishWidgetSnapshot()
+    }
+
+    private func pruneLocalStockHistory() -> Bool {
+        // A cached iCloud household must be cleaned up against the server.
+        guard !usesiCloud, UserDefaults.standard.object(forKey: "flist.selectedZoneName") == nil else { return false }
+        let cutoff = ShortageItem.stockExpirationCutoff()
+        let expiredIDs = Set(items.filter { $0.isExpiredFromStock(at: cutoff) }.map(\.id))
+        guard !expiredIDs.isEmpty else { return false }
+        items.removeAll { expiredIDs.contains($0.id) }
+        for id in expiredIDs { knownItems[id] = nil }
+        persistKnownItems()
+        return true
     }
 
     private func persistLocal() {

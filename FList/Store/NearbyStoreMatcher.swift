@@ -72,14 +72,14 @@ final class NearbyStoreMatcher: NSObject, CLLocationManagerDelegate {
         publish(nil)
     }
 
-    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    nonisolated func locationManagerDidChangeAuthorization(_: CLLocationManager) {
         Task { @MainActor in
             guard isRunning else { return }
             switch manager.authorizationStatus {
             case .authorizedAlways, .authorizedWhenInUse:
                 manager.startUpdatingLocation()
             default:
-                self.manager.stopUpdatingLocation()
+                manager.stopUpdatingLocation()
                 publish(nil)
             }
         }
@@ -152,7 +152,7 @@ final class NearbyStoreMatcher: NSObject, CLLocationManagerDelegate {
         do {
             let response = try await MKLocalSearch(request: request).start()
             if let nearUser = response.mapItems
-                .compactMap(\.placemark.location)
+                .map(\.location)
                 .map({ (location: $0, distance: userLocation.distance(from: $0)) })
                 .filter({ $0.distance <= 2_000 })
                 .min(by: { $0.distance < $1.distance })
@@ -163,9 +163,10 @@ final class NearbyStoreMatcher: NSObject, CLLocationManagerDelegate {
             // Fall through to address geocoding, which still works without a nearby POI.
         }
 
+        guard let request = MKGeocodingRequest(addressString: query) else { return nil }
         do {
-            let marks = try await CLGeocoder().geocodeAddressString(query)
-            return marks.first?.location?.coordinate
+            let mapItems = try await request.mapItems
+            return mapItems.first?.location.coordinate
         } catch {
             return nil
         }

@@ -448,7 +448,17 @@ final class CloudKitService {
             zoneRecordCache[share.recordID] = share
         }
 
-        let items = records.compactMap(ShortageItem.init(record:)).sorted { $0.createdAt > $1.createdAt }
+        let notificationEvents = records.compactMap(ItemNotificationEvent.init(record:))
+            .sorted { $0.createdAt < $1.createdAt }
+        var requestsByItem: [UUID: Int] = [:]
+        for event in notificationEvents where event.status == .needed && !event.isCreation {
+            requestsByItem[event.itemID, default: 0] += 1
+        }
+        let items = records.compactMap { record -> ShortageItem? in
+            guard var item = ShortageItem(record: record) else { return nil }
+            item.timesNeeded += requestsByItem[item.id, default: 0]
+            return item
+        }.sorted { $0.createdAt > $1.createdAt }
         let members = assembledMembers(from: records, share: share, context: context)
         let shoppingTrips = records.compactMap(ShoppingTrip.init(record:)).sorted { $0.createdAt > $1.createdAt }
         let recipes = records.compactMap(Recipe.init(record:))
@@ -473,8 +483,7 @@ final class CloudKitService {
             shops: shops,
             notificationPrefs: notificationPrefs,
             saveMyCartAPIKey: saveMyCartAPIKey,
-            notificationEvents: records.compactMap(ItemNotificationEvent.init(record:))
-                .sorted { $0.createdAt < $1.createdAt },
+            notificationEvents: notificationEvents,
             itemVersions: Dictionary(uniqueKeysWithValues: records.compactMap { record in
                 guard let id = UUID(uuidString: record.recordID.recordName), let version = record.recordChangeTag else { return nil }
                 return (id, version)
@@ -699,6 +708,56 @@ final class CloudKitService {
         let recordID = CKRecord.ID(recordName: item.id.uuidString, zoneID: context.zoneID)
         _ = try await context.database.deleteRecord(withID: recordID)
         zoneRecordCache[recordID] = nil
+    }
+
+    func expireRestockedItems(_ ids: [UUID], cutoff: Date) async throws -> (expired: Set<UUID>, shouldRetry: Bool) {
+        let context = try requireContext()
+        let scope = notificationScope
+        let recordIDs = ids.map { CKRecord.ID(recordName: $0.uuidString, zoneID: context.zoneID) }
+        let latestRecords = try await context.database.records(for: recordIDs)
+        guard notificationScope == scope else { return ([], false) }
+        var expired = Set<UUID>()
+        var shouldRetry = false
+        var recordsToSave: [CKRecord] = []
+        for (id, recordID) in zip(ids, recordIDs) {
+            do {
+                guard let record = try latestRecords[recordID]?.get() else {
+                    shouldRetry = true
+                    continue
+                }
+                guard let item = ShortageItem(record: record) else {
+                    expired.insert(id)
+                    zoneRecordCache[recordID] = record
+                    continue
+                }
+                guard item.isExpiredFromStock(at: cutoff) else { continue }
+                // A conditional save checks the change tag. A delete by ID could
+                // erase an item another device reused after this fetch.
+                for key in record.allKeys() where key != "status" { record[key] = nil }
+                recordsToSave.append(record)
+            } catch let error as CKError where error.code == .unknownItem {
+                expired.insert(id)
+                zoneRecordCache[recordID] = nil
+            } catch {
+                shouldRetry = true
+            }
+        }
+        guard !recordsToSave.isEmpty else { return (expired, shouldRetry) }
+        let result = try await context.database.modifyRecords(
+            saving: recordsToSave, deleting: [], savePolicy: .ifServerRecordUnchanged, atomically: false
+        )
+        guard notificationScope == scope else { return ([], false) }
+        for record in recordsToSave {
+            let recordID = record.recordID
+            if case .success(let saved) = result.saveResults[recordID],
+               let id = UUID(uuidString: recordID.recordName) {
+                expired.insert(id)
+                zoneRecordCache[recordID] = saved
+            } else {
+                shouldRetry = true
+            }
+        }
+        return (expired, shouldRetry)
     }
 
     func save(_ recipe: Recipe) async throws {
